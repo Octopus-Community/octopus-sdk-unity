@@ -58,11 +58,11 @@ public partial class OctopusSDK
             if (Mock.Enabled) { Mock.LastPrefilledPost = prefilled; Mock.CurrentScreen = "Create post"; }
         }
 
-        internal static void DisconnectUser()
+        internal static void DisconnectUser(int requestId)
         {
             Mock.Record("DisconnectUser");
             if (Mock.Enabled) Mock.EmitProfileChanged(null);
-            TriggerOnDisconnectUserCompleted();
+            CompleteDisconnect(requestId, null);
         }
 
         internal static void UpdateNotSeenNotificationsCount()

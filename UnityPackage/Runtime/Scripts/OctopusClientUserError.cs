@@ -35,8 +35,9 @@ public sealed class OctopusClientUserError
 
 internal static class OctopusClientUserErrorParsing
 {
-    internal static OctopusClientUserError FromJson(string json)
+    internal static OctopusClientUserError FromJson(string json, out bool tokenTimedOut)
     {
+        tokenTimedOut = false;
         try
         {
             var row = OctopusJson.ParseObject(json);
@@ -53,6 +54,9 @@ internal static class OctopusClientUserErrorParsing
                 case "invalidToken": code = OctopusClientUserErrorCode.InvalidToken; break;
                 case "communityAccessDenied": code = OctopusClientUserErrorCode.CommunityAccessDenied; break;
             }
+            string timeout;
+            tokenTimedOut = code == OctopusClientUserErrorCode.MissingToken
+                && row.TryGetValue("tokenTimedOut", out timeout) && timeout == "true";
             return new OctopusClientUserError(code, message);
         }
         catch (System.FormatException)

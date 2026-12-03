@@ -18,6 +18,11 @@ public partial class OctopusSDK
     private static OctopusCommunityMemberId _communityDataMember;
     private static int _communityDataGeneration;
 
+    private static void AdvanceCommunityDataGeneration()
+    {
+        _communityDataGeneration = _communityDataGeneration == int.MaxValue ? 1 : _communityDataGeneration + 1;
+    }
+
     /// <summary>Raised on the Unity main thread with the observed member's public community data.
     /// The snapshot is null when unavailable.</summary>
     public static event Action<OctopusCommunityData> OnCommunityDataChanged;
@@ -79,7 +84,7 @@ public partial class OctopusSDK
         OctopusMainThread.EnsureExists();
         _communityDataMember = memberId;
         _observingCommunityData = true;
-        _communityDataGeneration++;
+        AdvanceCommunityDataGeneration();
         try
         {
 #if UNITY_EDITOR
@@ -94,7 +99,7 @@ public partial class OctopusSDK
             }
 #elif UNITY_IOS
             OctopusChannel.Initialize();
-            OctopusSdkStartObservingCommunityData(memberId.ProfileId, memberId.ClientUserId);
+            OctopusSdkStartObservingCommunityData(_communityDataGeneration, memberId.ProfileId, memberId.ClientUserId);
 #else
             QueueCommunityData(null);
 #endif
@@ -103,7 +108,7 @@ public partial class OctopusSDK
         {
             _observingCommunityData = false;
             _communityDataMember = null;
-            _communityDataGeneration++;
+            AdvanceCommunityDataGeneration();
             Debug.LogError("[Octopus SDK] Could not start community-data observation.");
         }
     }
@@ -114,7 +119,7 @@ public partial class OctopusSDK
     {
         _observingCommunityData = false;
         _communityDataMember = null;
-        _communityDataGeneration++;
+        AdvanceCommunityDataGeneration();
 #if UNITY_EDITOR
         Mock.Record("StopObservingCommunityData");
 #elif UNITY_ANDROID
@@ -163,14 +168,20 @@ public partial class OctopusSDK
         int generation = _communityDataGeneration;
         OctopusMainThread.Post(() =>
         {
-            if (_observingCommunityData && generation == _communityDataGeneration)
-                OnCommunityDataChanged?.Invoke(data);
+            var handlers = OnCommunityDataChanged;
+            if (handlers == null) return;
+            foreach (Action<OctopusCommunityData> handler in handlers.GetInvocationList())
+            {
+                // An earlier subscriber can select another member while this snapshot is being delivered.
+                if (!_observingCommunityData || generation != _communityDataGeneration) return;
+                handler(data);
+            }
         });
     }
 
     internal static void ResetCommunityDataState(bool stopObservation)
     {
-        _communityDataGeneration++;
+        AdvanceCommunityDataGeneration();
         if (stopObservation)
         {
             _observingCommunityData = false;
@@ -204,13 +215,23 @@ public partial class OctopusSDK
         public void OnFetchCommunityDataResult(string payload) { ReceiveCommunityDataResponse(payload, false); }
         /// <summary>Native fetch error: request id, newline, message.</summary>
         public void OnFetchCommunityDataError(string payload) { ReceiveCommunityDataResponse(payload, true); }
-        /// <summary>Native observation snapshot: JSON object or literal null.</summary>
-        public void OnCommunityDataChanged(string json) { ReceiveCommunityData(json); }
+        /// <summary>Receives an observation snapshot. iOS prefixes the JSON with its observation ID.</summary>
+        public void OnCommunityDataChanged(string json)
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            ReceiveCommunityData(json);
+#else
+            int observationId;
+            string snapshot;
+            if (TryParseLifecycleResponse(json, out observationId, out snapshot) && observationId == _communityDataGeneration)
+                ReceiveCommunityData(snapshot);
+#endif
+        }
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
     [DllImport("__Internal")] private static extern void OctopusSdkFetchCommunityData(int requestId, string profileId, string clientUserId);
-    [DllImport("__Internal")] private static extern void OctopusSdkStartObservingCommunityData(string profileId, string clientUserId);
+    [DllImport("__Internal")] private static extern void OctopusSdkStartObservingCommunityData(int observationId, string profileId, string clientUserId);
     [DllImport("__Internal")] private static extern void OctopusSdkStopObservingCommunityData();
 #endif
 }

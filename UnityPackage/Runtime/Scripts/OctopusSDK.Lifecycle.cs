@@ -65,6 +65,9 @@ public partial class OctopusSDK
         int id = BeginLifecycleRequest(onCompleted, onError);
         if (id == 0) return;
         TokenProvider = null;
+#if UNITY_ANDROID || UNITY_EDITOR
+        _pendingSnapshotGeneration = NextSnapshotGeneration();
+#endif
         ResetCommunityDataState(false);
         try
         {
@@ -76,13 +79,13 @@ public partial class OctopusSDK
             using (var plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
             {
                 plugin.CallStatic("switchCommunity", id, apiKey, mode.Mode, mode.AppManagedFieldsAsIntArray,
-                    host, apiServerPort, Version);
+                    host, apiServerPort, _pendingSnapshotGeneration, Version);
             }
 #elif UNITY_IOS
             SetUnityTheme();
             RegisterIosBridgeCallbacks();
             OctopusSdkSwitchCommunity(id, apiKey, mode.Mode, mode.AppManagedFieldsAsIntArray,
-                mode.AppManagedFieldsAsIntArray.Length, host, apiServerPort, Version);
+                mode.AppManagedFieldsAsIntArray.Length, host, apiServerPort, _communityDataGeneration, Version);
 #else
             QueueLifecycleResponse(id + "\nUnsupported platform.", true);
 #endif
@@ -138,6 +141,9 @@ public partial class OctopusSDK
         int id = BeginLifecycleRequest(onCompleted, onError);
         if (id == 0) return;
         TokenProvider = null;
+#if UNITY_ANDROID || UNITY_EDITOR
+        _pendingSnapshotGeneration = NextSnapshotGeneration();
+#endif
         ResetCommunityDataState(true);
         try
         {
@@ -167,6 +173,7 @@ public partial class OctopusSDK
     /// </summary>
     public static void Close()
     {
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.Close();
 #elif UNITY_ANDROID
@@ -191,7 +198,9 @@ public partial class OctopusSDK
         OctopusChannel.Initialize();
 #endif
         if (_nextLifecycleRequestId == int.MaxValue) _nextLifecycleRequestId = 0;
+        SetBridgeShareSigner(null);
         ClearClientPostSession();
+        StartDisconnectSession();
         _lifecycleRequestId = ++_nextLifecycleRequestId;
         _lifecycleCompleted = onCompleted;
         _lifecycleError = onError;
@@ -223,6 +232,14 @@ public partial class OctopusSDK
             _lifecycleRequestId = 0;
             _lifecycleCompleted = null;
             _lifecycleError = null;
+            if (_pendingSnapshotGeneration != 0)
+            {
+                const string retired = "session-retired\n";
+                bool retiredOnFailure = failed && message.StartsWith(retired, StringComparison.Ordinal);
+                if (!failed || retiredOnFailure) ReplaceSessionSnapshots(_pendingSnapshotGeneration);
+                _pendingSnapshotGeneration = 0;
+                if (retiredOnFailure) message = message.Substring(retired.Length);
+            }
             if (failed) ReportLifecycleError(error, message);
             else completed?.Invoke();
         });
@@ -246,7 +263,7 @@ public partial class OctopusSDK
 #if UNITY_IOS && !UNITY_EDITOR
     [DllImport("__Internal")]
     private static extern void OctopusSdkSwitchCommunity(int requestId, string apiKey, string mode,
-        int[] fields, int fieldsCount, string apiServerHost, int apiServerPort, string wrapperVersion);
+        int[] fields, int fieldsCount, string apiServerHost, int apiServerPort, int observationId, string wrapperVersion);
     [DllImport("__Internal")] private static extern void OctopusSdkReset(int requestId);
     [DllImport("__Internal")] private static extern void OctopusSdkStop(int requestId);
     [DllImport("__Internal")] private static extern void OctopusSdkClose([MarshalAs(UnmanagedType.I1)] bool keepState);

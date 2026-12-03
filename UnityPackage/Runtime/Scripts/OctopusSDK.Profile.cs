@@ -70,20 +70,49 @@ public partial class OctopusSDK
         QueueProfile(profile);
     }
 
-    private static int _profileDispatchGeneration;
+    internal static int SnapshotGeneration { get; private set; }
+
+    private static int _nextSnapshotGeneration;
+    private static int _pendingSnapshotGeneration;
+
+    private static int NextSnapshotGeneration()
+    {
+        if (_nextSnapshotGeneration == int.MaxValue) _nextSnapshotGeneration = 0;
+        return ++_nextSnapshotGeneration;
+    }
+
+    private static void ReplaceSessionSnapshots(int generation)
+    {
+        if (SnapshotGeneration == generation) return;
+        SnapshotGeneration = generation;
+        CurrentProfile = null;
+        HasAccessToCommunity = false;
+        CommunityAccessDeniedReason = null;
+        ResetNotSeenNotificationsCount();
+    }
+
+    // A refused switch or a JNI failure leaves the previous collector and its snapshots valid.
+    // The new collector may emit before its lifecycle completion reaches the Unity main thread.
+    private static bool TryReadAndroidSnapshot(string payload, out string value)
+    {
+        int generation;
+        if (!TryParseLifecycleResponse(payload, out generation, out value)) return false;
+        if (generation == _pendingSnapshotGeneration) ReplaceSessionSnapshots(generation);
+        return generation == SnapshotGeneration;
+    }
 
     internal static void ResetProfileObservation()
     {
-        _profileDispatchGeneration++;
+        SnapshotGeneration = NextSnapshotGeneration();
         CurrentProfile = null;
     }
 
     private static void QueueProfile(OctopusProfile profile)
     {
-        int generation = _profileDispatchGeneration;
+        int generation = SnapshotGeneration;
         OctopusMainThread.Post(() =>
         {
-            if (generation != _profileDispatchGeneration) return;
+            if (generation != SnapshotGeneration) return;
             CurrentProfile = profile;
             OnProfileChanged?.Invoke(profile);
         });
@@ -93,13 +122,32 @@ public partial class OctopusSDK
     private partial class OctopusBridgeListenerProxy
     {
         /// <summary>Receives the Android observer snapshot and queues Unity-thread delivery.</summary>
-        public void onProfileChanged(string json) { ReceiveProfile(json); }
+        public void onProfileChanged(string json) { ReceiveAndroidProfile(json); }
     }
 #endif
 
+    internal static void ReceiveAndroidProfile(string payload)
+    {
+        // The listener proxy can run on Android's thread. Validate after reaching the Unity thread.
+        OctopusMainThread.Post(() =>
+        {
+            string json;
+            if (!TryReadAndroidSnapshot(payload, out json)) return;
+            CurrentProfile = OctopusProfileParsing.FromJson(json);
+            OnProfileChanged?.Invoke(CurrentProfile);
+        });
+    }
+
     public partial class OctopusChannel : MonoBehaviour
     {
-        /// <summary>Native profile observer landing pad; payload is a profile JSON object or null.</summary>
-        public void OnProfileChanged(string json) { ReceiveProfile(json); }
+        /// <summary>Native profile observer landing pad. Android prefixes the profile JSON with its session generation.</summary>
+        public void OnProfileChanged(string json)
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            ReceiveAndroidProfile(json);
+#else
+            ReceiveProfile(json);
+#endif
+        }
     }
 }

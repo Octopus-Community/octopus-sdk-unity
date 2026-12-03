@@ -64,6 +64,8 @@ public partial class OctopusSDK
             LastOpenedPost = null;
             LastPrefilledPost = null;
             LastTrackedEvent = null;
+            _activeBridgeShareSigner = null;
+            _mockSignatureRequestId = null;
             LastBridgeShareSignature = null;
             LastBridgeShareSignatureFailed = false;
         }
@@ -85,8 +87,14 @@ public partial class OctopusSDK
         public static string LastBridgeShareSignature { get; private set; }
         /// <summary>True if the last simulated signature request failed (no signer, host threw, or empty result).</summary>
         public static bool LastBridgeShareSignatureFailed { get; private set; }
-        internal static void RecordBridgeShareSignature(string jwt) { LastBridgeShareSignature = jwt; LastBridgeShareSignatureFailed = false; }
-        internal static void RecordBridgeShareSignatureFailed() { LastBridgeShareSignature = null; LastBridgeShareSignatureFailed = true; }
+        private static string _mockSignatureRequestId;
+        internal static void RetireBridgeShareRequest() { _mockSignatureRequestId = null; }
+        internal static void RecordBridgeShareSignature(string requestId, string jwt)
+        {
+            if (requestId != _mockSignatureRequestId) return;
+            LastBridgeShareSignatureFailed = string.IsNullOrEmpty(jwt);
+            LastBridgeShareSignature = LastBridgeShareSignatureFailed ? null : jwt;
+        }
 
         // Drivers below simulate native callbacks on demand. They fire unconditionally,
         // independent of Enabled — Enabled gates recording/overlay/auto-emit, but a driver
@@ -125,8 +133,11 @@ public partial class OctopusSDK
 
         /// <summary>Simulate the SDK asking the host to sign a bridge-share image; runs the active
         /// SignBridgeShare callback captured by the last OpenCreatePost and records its JWT.</summary>
-        public static void EmitBridgeShareSignatureRequest(string fingerprint) =>
-            OctopusSDK.TriggerBridgeShareSign(fingerprint);
+        public static void EmitBridgeShareSignatureRequest(string fingerprint)
+        {
+            _mockSignatureRequestId = Guid.NewGuid().ToString("N");
+            _ = TriggerBridgeShareSign((_activeBridgeShareSigner?.Id ?? "") + "\n" + _mockSignatureRequestId + "\n" + fingerprint);
+        }
     }
 }
 #endif

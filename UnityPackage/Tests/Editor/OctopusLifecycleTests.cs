@@ -6,9 +6,7 @@ public class OctopusLifecycleTests
 {
     private static void Drain()
     {
-        var dispatcher = Object.FindObjectOfType<OctopusMainThread>();
-        typeof(OctopusMainThread).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic)
-            .Invoke(dispatcher, null);
+        OctopusMainThread.Drain();
     }
 
     [SetUp]
@@ -130,6 +128,86 @@ public class OctopusLifecycleTests
         OctopusSDK.SwitchCommunity("YOUR_API_KEY", ConnectionMode.SSO());
         Drain();
         Assert.IsTrue(OctopusSDK.MockBackend.LifecycleInitialized);
+    }
+
+    [Test]
+    public void StopClearsSessionSnapshotsBeforeCompletionAndInvalidatesQueuedProfile()
+    {
+        OctopusSDK.Mock.EmitProfileChanged(new OctopusProfile(clientUserId: "previous"));
+        OctopusSDK.Mock.EmitHasAccessToCommunity(true);
+        OctopusSDK.Mock.EmitCommunityAccessDeniedReason(OctopusCommunityAccessDeniedReason.AccountBanned);
+        OctopusSDK.Mock.EmitNotSeenCount(5);
+        Drain();
+        Assert.IsNotNull(OctopusSDK.CurrentProfile);
+        Assert.IsTrue(OctopusSDK.HasAccessToCommunity);
+        OctopusSDK.Mock.EmitProfileChanged(new OctopusProfile(clientUserId: "late"));
+        bool clearedAtCompletion = false;
+        OctopusSDK.Stop(() => clearedAtCompletion = OctopusSDK.CurrentProfile == null && !OctopusSDK.HasAccessToCommunity);
+        Drain();
+        Assert.IsTrue(clearedAtCompletion);
+        Assert.IsNull(OctopusSDK.CommunityAccessDeniedReason);
+
+        int? replay = null;
+        System.Action<int> handler = value => replay = value;
+        OctopusSDK.OnNotSeenNotificationsCount += handler;
+        try { Assert.IsNull(replay); }
+        finally { OctopusSDK.OnNotSeenNotificationsCount -= handler; }
+    }
+
+    [Test]
+    public void AndroidProfileFromRetiredCollectorCannotOverwriteNextSession()
+    {
+        int oldGeneration = OctopusSDK.SnapshotGeneration;
+        OctopusSDK.ReceiveAndroidProfile(oldGeneration + "\n{\"clientUserId\":\"queued\"}");
+        OctopusSDK.SwitchCommunity("YOUR_API_KEY", ConnectionMode.SSO());
+        Drain();
+        Assert.IsNull(OctopusSDK.CurrentProfile);
+        OctopusSDK.ReceiveAndroidProfile(OctopusSDK.SnapshotGeneration + "\n{\"clientUserId\":\"current\"}");
+        OctopusSDK.ReceiveAndroidProfile(oldGeneration + "\n{\"clientUserId\":\"late\"}");
+        Drain();
+        Assert.AreEqual("current", OctopusSDK.CurrentProfile.ClientUserId);
+    }
+
+    [Test]
+    public void RefusedInitializationPreservesCurrentAndFutureSessionSnapshots()
+    {
+        int generation = OctopusSDK.SnapshotGeneration;
+        OctopusSDK.ReceiveAndroidProfile(generation + "\n{\"clientUserId\":\"current\"}");
+        Drain();
+        Assert.Throws<System.InvalidOperationException>(() => OctopusSDK.InitializeSessionSnapshots(
+            proposed => { throw new System.InvalidOperationException(); }));
+        OctopusSDK.InitializeSessionSnapshots(proposed => generation);
+        Assert.AreEqual("current", OctopusSDK.CurrentProfile.ClientUserId);
+        OctopusSDK.ReceiveAndroidProfile(generation + "\n{\"clientUserId\":\"updated\"}");
+        Drain();
+        Assert.AreEqual("updated", OctopusSDK.CurrentProfile.ClientUserId);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void FailedTransitionOnlyRetiresSnapshotsWhenTheNativeSessionEnded(bool stop, bool retired)
+    {
+        int generation = OctopusSDK.SnapshotGeneration;
+        OctopusSDK.ReceiveAndroidProfile(generation + "\n{\"clientUserId\":\"current\"}");
+        Drain();
+        // Deliver the failure first. The editor mock's automatic success then serves as a duplicate reply.
+        var counter = typeof(OctopusSDK).GetField("_nextLifecycleRequestId", BindingFlags.Static | BindingFlags.NonPublic);
+        int next = (int)counter.GetValue(null);
+        int id = next == int.MaxValue ? 1 : next + 1;
+        OctopusSDK.QueueLifecycleResponse(id + "\n" + (retired ? "session-retired\n" : "") + "failed", true);
+        string error = null;
+        if (stop) OctopusSDK.Stop(null, e => error = e);
+        else OctopusSDK.SwitchCommunity("YOUR_API_KEY", ConnectionMode.SSO(), null, e => error = e);
+        Drain();
+
+        Assert.AreEqual("failed", error);
+        if (retired) Assert.IsNull(OctopusSDK.CurrentProfile);
+        else Assert.AreEqual("current", OctopusSDK.CurrentProfile.ClientUserId);
+        OctopusSDK.ReceiveAndroidProfile(generation + "\n{\"clientUserId\":\"updated\"}");
+        Drain();
+        if (retired) Assert.IsNull(OctopusSDK.CurrentProfile);
+        else Assert.AreEqual("updated", OctopusSDK.CurrentProfile.ClientUserId);
     }
 
     [Test]

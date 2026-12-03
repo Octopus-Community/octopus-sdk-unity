@@ -127,21 +127,28 @@ public partial class OctopusSDK
 
     public partial class OctopusChannel : MonoBehaviour
     {
-        // Reactive push: native emits "true"/"false" on subscription and on every change.
+        // Android prefixes the boolean with the session generation and a newline.
         public void OnHasAccessToCommunity(string value)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!TryReadAndroidSnapshot(value, out value)) return;
+#endif
             OctopusSDK.TriggerOnHasAccessToCommunity(value == "true");
         }
 
         /// <summary>
         /// Receives the native community access denial reason on subscription and on every change,
         /// updates the cached reason, and raises the change event.
-        /// The payload is an UPPER_SNAKE reason name such as <c>ACCOUNT_BANNED</c>, or an empty string
+        /// Android prefixes the value with the session generation and a newline.
+        /// The value is an UPPER_SNAKE reason name such as <c>ACCOUNT_BANNED</c>, or an empty string
         /// when access is granted or the reason is not known yet. Unrecognized names map to
         /// <see cref="OctopusCommunityAccessDeniedReason.Unknown"/>.
         /// </summary>
         public void OnCommunityAccessDeniedReason(string value)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!TryReadAndroidSnapshot(value, out value)) return;
+#endif
             OctopusSDK.TriggerOnCommunityAccessDeniedReason(OctopusSDK.ParseCommunityAccessDeniedReason(value));
         }
 

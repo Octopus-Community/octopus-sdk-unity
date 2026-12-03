@@ -194,6 +194,14 @@ public class OctopusMockNotificationsTests
         Assert.AreEqual(s.InitialNotSeenCount, seen);
     }
 
+    [TestCase(null)]
+    [TestCase("")]
+    public void RegisterNotificationsToken_IgnoresUnavailableTokens(string token)
+    {
+        OctopusSDK.RegisterNotificationsToken(token);
+        Assert.IsFalse(OctopusSDK.Mock.LastCall("RegisterNotificationsToken").HasValue);
+    }
+
     [Test]
     public void RegisterNotificationsToken_Records()
     {

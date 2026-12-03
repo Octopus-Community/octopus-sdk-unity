@@ -11,8 +11,8 @@ using UnityEngine;
 public partial class OctopusSDK
 {
     private delegate void EventCallbackDelegate(IntPtr utf8Json);
-    private delegate void TokenRequestCallbackDelegate();
-    private delegate void SignRequestCallbackDelegate(IntPtr utf8Fingerprint);
+    private delegate void TokenRequestCallbackDelegate(IntPtr utf8Payload);
+    private delegate void SignRequestCallbackDelegate(IntPtr utf8Payload);
     // Synchronous (returns a value), unlike the fire-and-forget callbacks above.
     private delegate int UrlStrategyCallbackDelegate(IntPtr utf8Url);
 
@@ -34,19 +34,18 @@ public partial class OctopusSDK
     }
 
     [MonoPInvokeCallback(typeof(TokenRequestCallbackDelegate))]
-    private static void OnTokenRequestFromNative()
+    private static void OnTokenRequestFromNative(IntPtr utf8Payload)
     {
-        try { TriggerOnTokenRequested(); }
+        try { TriggerOnTokenRequested(Marshal.PtrToStringUTF8(utf8Payload)); }
         catch (Exception e) { UnityEngine.Debug.LogException(e); }
     }
 
     [MonoPInvokeCallback(typeof(SignRequestCallbackDelegate))]
-    private static void OnBridgeShareSignRequestFromNative(IntPtr utf8Fingerprint)
+    private static void OnBridgeShareSignRequestFromNative(IntPtr utf8Payload)
     {
         try
         {
-            string fingerprint = Marshal.PtrToStringUTF8(utf8Fingerprint);
-            TriggerBridgeShareSign(fingerprint ?? "");
+            RequestBridgeShareSignature(Marshal.PtrToStringUTF8(utf8Payload));
         }
         catch (Exception e) { UnityEngine.Debug.LogException(e); }
     }

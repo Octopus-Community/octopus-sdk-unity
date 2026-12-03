@@ -59,7 +59,16 @@ private var octopus: OctopusSDK?
 // Snapshot of the last successful initialization; community switches keep the host's audio policy.
 private var initializedAppManagedAudioSession = false
 private weak var presentedViewController: UIViewController?
-private var tokenCheckedContinuation: CheckedContinuation<String, Never>?
+private let clientUserTokenTimeout: TimeInterval = 60
+private let tokenRequestLock = NSLock()
+private var nextTokenRequestId: Int32 = 0
+// One entry per outstanding request, as on Android: overlapping requests (a connect and a native
+// refresh) each wait for their own reply. Removing the entry under the lock lets exactly one of
+// the reply, the timeout and a session change resume its continuation.
+// Bumped by every session change (initialize, connect, disconnect, reset, stop, community switch):
+// a provider handed out before the change answers "" instead of asking the host for a token.
+private var tokenSessionGeneration: UInt64 = 0
+private var pendingTokenRequests: [Int32: (continuation: CheckedContinuation<String, Never>, timer: DispatchSourceTimer)] = [:]
 private var lightColorScheme: OctopusTheme.Colors?
 private var darkColorScheme: OctopusTheme.Colors?
 
@@ -176,7 +185,7 @@ private func decodeNavigationMode(_ code: Int32, profile: Bool = false) -> Octop
 // public (not private): these are parameter types of the public @_cdecl OctopusSdkSetBridgeCallbacks,
 // and Swift requires a public function's parameter types to be at least as accessible as the function.
 public typealias EventCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
-public typealias TokenRequestCallback = @convention(c) () -> Void
+public typealias TokenRequestCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
 public typealias BridgeShareSignCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
 // Synchronous (returns a value): resolves the host's URL-interception strategy off the player loop.
 // 0 = HandledByApp, 1 = HandledByOctopus. Mirrors Android's loop-independent resolveUrlStrategy.
@@ -185,8 +194,7 @@ private var eventCallback: EventCallback?
 private var tokenRequestCallback: TokenRequestCallback?
 private var bridgeShareSignCallback: BridgeShareSignCallback?
 private var urlStrategyCallback: UrlStrategyCallback?
-private var bridgeShareSignContinuation: CheckedContinuation<String?, Error>?
-private enum BridgeShareSignError: Error { case noCallback, superseded, hostFailed }
+private enum BridgeShareSignError: Error { case noCallback, hostFailed }
 
 @_cdecl("OctopusSdkSetBridgeCallbacks")
 public func OctopusSdkSetBridgeCallbacks(eventCb: EventCallback?, tokenCb: TokenRequestCallback?, signCb: BridgeShareSignCallback?, urlStrategyCb: UrlStrategyCallback?) {
@@ -241,10 +249,13 @@ public func OctopusSdkInitialize(
     apiKey: UnsafePointer<Int8>, connectionMode: UnsafePointer<Int8>,
     appManagedFields: UnsafePointer<Int32>, appManagedFieldsCount: Int32,
     apiServerHost: UnsafePointer<Int8>, apiServerPort: Int32,
-    initializationOptionsJson: UnsafePointer<Int8>, wrapperVersion: UnsafePointer<Int8>
+    initializationOptionsJson: UnsafePointer<Int8>, observationId: Int32, wrapperVersion: UnsafePointer<Int8>
 ) {
     let key = String(cString: apiKey)
+    retireTokenRequests()
+    communityDataObservationId = observationId
     guard let connMode = parseConnectionMode(connectionMode, appManagedFields, appManagedFieldsCount) else {
+        bindCommunityDataObservation()
         print("[Octopus SDK] Initialization requires SSO connection mode.")
         return
     }
@@ -275,6 +286,7 @@ public func OctopusSdkInitialize(
         configureLifecycleBridge()
     } catch {
         // Do not echo exception text that may contain a supplied credential.
+        bindCommunityDataObservation()
         print("[Octopus SDK] Initialization failed.")
     }
 }
@@ -416,42 +428,88 @@ public func OctopusSdkOpenPost(postId: UnsafePointer<Int8>, navigationMode: Int3
     presentHome(initialScreen: pid.isEmpty ? .mainFeed : .post(.init(postId: pid)), payloadJson: nil, navigationMode: navigationMode)
 }
 
-// Builds the bridge-share signing closure handed to OctopusPrefilledPost. Defined out-of-line so
-// its throwing async body isn't inside the Task { } closure (which otherwise makes Task-init
-// overload resolution ambiguous). The host signs on its backend; when it can't (no callback, or the
-// host signer throws / returns empty) we return nil, as Android's bridgeShareTokenProvider does: the
-// SDK sends the post unsigned and the server decides, publishing it where the community allows
-// member pictures and refusing it, with the editor's error, where it does not.
-private func makeBridgeShareSignClosure() -> @Sendable (_ bridgeFingerprint: String) async throws -> String? {
-    return { fingerprint in
-        guard let cb = bridgeShareSignCallback else { return nil }
-        return try await withCheckedThrowingContinuation { continuation in
-            // Register the continuation BEFORE invoking C#. The C# callback can resolve synchronously
-            // (a host signer that throws or returns immediately runs entirely inside cb($0)), firing
-            // the reply right here — if we stored the continuation after cb(), that reply would
-            // resume a nil continuation (no-op) and this await would hang forever.
-            bridgeShareSignContinuation?.resume(throwing: BridgeShareSignError.superseded) // overlap guard
-            bridgeShareSignContinuation = continuation
-            fingerprint.withCString { cb($0) }
+// Entry points, reverse callbacks and image loading run on different threads. A presentation
+// owns both its cancellable preparation task and every signing continuation it has registered.
+private final class ComposerPresentation: @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var current: ComposerPresentation?
+    private var preparation: Task<Void, Never>?
+    private var requests: [String: CheckedContinuation<String?, Error>] = [:]
+
+    @discardableResult
+    static func begin(_ prepare: (@Sendable (ComposerPresentation) async -> Void)? = nil) -> ComposerPresentation {
+        let next = ComposerPresentation()
+        let previous = lock.withLock {
+            let previous = current
+            current = next
+            if let prepare { next.preparation = Task { await prepare(next) } }
+            return previous
         }
+        previous?.cancel()
+        return next
+    }
+
+    static func retire(_ owner: ComposerPresentation? = nil, draftsOnly: Bool = false) {
+        let previous = lock.withLock { () -> ComposerPresentation? in
+            guard owner == nil || current === owner else { return nil }
+            if draftsOnly && current?.preparation == nil { return nil }
+            defer { current = nil }
+            return current
+        }
+        previous?.cancel()
+    }
+
+    var isCurrent: Bool { Self.lock.withLock { Self.current === self } }
+
+    private func cancel() {
+        let pending = Self.lock.withLock {
+            defer { requests.removeAll() }
+            return Array(requests.values)
+        }
+        preparation?.cancel()
+        for reply in pending { reply.resume(throwing: CancellationError()) }
+    }
+
+    func sign(_ fingerprint: String, signerId: String) async throws -> String? {
+        guard let callback = bridgeShareSignCallback else { return nil }
+        let id = UUID().uuidString
+        return try await withCheckedThrowingContinuation { continuation in
+            let registered = Self.lock.withLock {
+                guard Self.current === self else { return false }
+                requests[id] = continuation
+                return true
+            }
+            guard registered else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 60) { Self.reply(id, token: nil) }
+            "\(signerId)\n\(id)\n\(fingerprint)".withCString { callback($0) }
+        }
+    }
+
+    static func reply(_ id: String, token: String?) {
+        let continuation = lock.withLock { current?.requests.removeValue(forKey: id) }
+        continuation?.resume(returning: token)
     }
 }
 
 @_cdecl("OctopusSdkOpenCreatePost")
 public func OctopusSdkOpenCreatePost(
     text: UnsafePointer<Int8>, topicId: UnsafePointer<Int8>, imagePathsJson: UnsafePointer<Int8>,
-    ctaLabelJson: UnsafePointer<Int8>, ctaUrl: UnsafePointer<Int8>, hasSigner: Int32, navigationMode: Int32
+    ctaLabelJson: UnsafePointer<Int8>, ctaUrl: UnsafePointer<Int8>, signerId: UnsafePointer<Int8>, navigationMode: Int32
 ) {
     let textStr = String(cString: text)
     let topicStr = String(cString: topicId)
     let paths = imagePathsFromJson(String(cString: imagePathsJson))
     let ctaLabelStr = String(cString: ctaLabelJson)
     let ctaUrlStr = String(cString: ctaUrl)
-    let wantsSigner = hasSigner != 0
-    Task {
+    let signer = String(cString: signerId)
+    ComposerPresentation.begin { presentation in
         // An image that cannot be read is left out, as the single image was before.
         var images: [Data] = []
         for path in paths {
+            guard !Task.isCancelled else { return }
             if let data = await fetchImageData(fromPathOrUrl: path) { images.append(data) }
         }
 
@@ -468,11 +526,12 @@ public func OctopusSdkOpenCreatePost(
             }
         }
 
-        // Hand the SDK-computed fingerprint to C# over the loop-independent lane; await the JWT.
-        // The closure is built out-of-line (see makeBridgeShareSignClosure) to keep its throwing
-        // async body out of this Task { } closure.
-        let sign: (@Sendable (_ bridgeFingerprint: String) async throws -> String?)? =
-            wantsSigner ? makeBridgeShareSignClosure() : nil
+        let sign: (@Sendable (String) async throws -> String?)?
+        if signer.isEmpty {
+            sign = nil
+        } else {
+            sign = { try await presentation.sign($0, signerId: signer) }
+        }
 
         // Since iOS 1.13.0 text and images are both optional, so a topic-only (or CTA-only)
         // request builds a real payload instead of being downgraded to the empty editor —
@@ -492,7 +551,8 @@ public func OctopusSdkOpenCreatePost(
                 text: textStr.isEmpty ? nil : textStr, images: images,
                 topicId: topicStr.isEmpty ? nil : topicStr, cta: cta, sign: sign))
         }
-        presentHome(initialScreen: .createPost(info), payloadJson: nil, navigationMode: navigationMode)
+        presentHome(initialScreen: .createPost(info), payloadJson: nil, navigationMode: navigationMode,
+                    composer: presentation)
     }
 }
 
@@ -619,6 +679,7 @@ public func OctopusSdkOpenProfile(clientUserId: UnsafePointer<Int8>, navigationM
 
 @_cdecl("OctopusSdkOpenActivity")
 public func OctopusSdkOpenActivity(navigationMode: Int32) {
+    let presentation = ComposerPresentation.begin()
     DispatchQueue.main.async {
         var screen: OctopusInitialScreen = .mainFeed
         // `core` is package-visible in the Swift SDK; same reflection as React Native and
@@ -637,7 +698,7 @@ public func OctopusSdkOpenActivity(navigationMode: Int32) {
             }
         }
         // `octopus == nil` needs no log here: presentHome reports "SDK not initialized" and bails.
-        presentHome(initialScreen: screen, payloadJson: nil, navigationMode: navigationMode)
+        presentHome(initialScreen: screen, payloadJson: nil, navigationMode: navigationMode, composer: presentation)
     }
 }
 
@@ -664,7 +725,7 @@ public func OctopusSdkOpenMemberActivity(profileId: UnsafePointer<CChar>?, clien
 
 private func presentHome(initialScreen: OctopusInitialScreen, payloadJson: String?,
                          navigationMode: Int32 = -1, opensProfile: Bool = false,
-                         profileClientUserId: String? = nil) {
+                         profileClientUserId: String? = nil, composer: ComposerPresentation = ComposerPresentation.begin()) {
     // Decode the octopus payload (if any) into the userInfo["data"] shape the SDK expects.
     var userInfo: [AnyHashable: Any]? = nil
     if let payloadJson,
@@ -674,6 +735,7 @@ private func presentHome(initialScreen: OctopusInitialScreen, payloadJson: Strin
     }
 
     DispatchQueue.main.async {
+        guard composer.isCurrent else { return }
         // Reuse the existing controller only when re-opening the main feed AND it already
         // hosts the main feed (preserves the user's place on close/reopen). A specific
         // destination, a notification payload, or a main-feed request that follows a
@@ -747,6 +809,7 @@ private func presentHome(initialScreen: OctopusInitialScreen, payloadJson: Strin
             octopusControllerShowsMainFeed = !opensProfile && isMainFeed(effectiveScreen)
         }
 
+        octopusController?.composer = composer
         if octopusController?.presentingViewController == nil {
             // Force orientation (if configured) BEFORE presenting, so UIKit's presentation-time
             // orientation query already sees the widened app mask (avoids the shouldAutorotate
@@ -785,6 +848,7 @@ private func isMainFeed(_ screen: OctopusInitialScreen) -> Bool {
 
 @_cdecl("OctopusSdkClose")
 public func OctopusSdkClose(keepState: Bool = true) {
+    ComposerPresentation.retire()
     DispatchQueue.main.async {
         octopusController?.dismiss(animated: true)
         if !keepState {
@@ -800,6 +864,11 @@ private var communityDataCancellable: AnyCancellable?
 private var observingCommunityData = false
 private var communityDataProfileId: String?
 private var communityDataClientUserId: String?
+// The C# generation of the latest Initialize, SwitchCommunity or StartObservingCommunityData call.
+// A switch rebinds when it completes, after an await: reading the id then, instead of the one its
+// call carried, keeps a member the host started observing during the switch (the C# filter drops
+// snapshots tagged with an older generation).
+private var communityDataObservationId: Int32 = 0
 
 private func communityDataToJson(_ data: OctopusCommunityData?) -> String {
     guard let data else { return "null" }
@@ -821,6 +890,7 @@ private func communityDataToJson(_ data: OctopusCommunityData?) -> String {
 
 private func bindCommunityDataObservation() {
     communityDataCancellable = nil
+    let observationId = communityDataObservationId
     guard observingCommunityData, let sdk = octopus else { return }
     let publisher: AnyPublisher<OctopusCommunityData?, Never>
     if let profileId = communityDataProfileId {
@@ -829,7 +899,7 @@ private func bindCommunityDataObservation() {
         publisher = sdk.communityDataPublisher(clientUserId: clientUserId)
     } else { return }
     communityDataCancellable = publisher.sink { data in
-        sendUnityMessage("OctopusChannel", "OnCommunityDataChanged", communityDataToJson(data))
+        sendUnityMessage("OctopusChannel", "OnCommunityDataChanged", "\(observationId)\n\(communityDataToJson(data))")
     }
 }
 
@@ -845,22 +915,23 @@ private func isValidCommunityMemberId(_ profileId: String?, _ clientUserId: Stri
 }
 
 @_cdecl("OctopusSdkStartObservingCommunityData")
-public func OctopusSdkStartObservingCommunityData(profileId: UnsafePointer<CChar>?, clientUserId: UnsafePointer<CChar>?) {
+public func OctopusSdkStartObservingCommunityData(observationId: Int32, profileId: UnsafePointer<CChar>?, clientUserId: UnsafePointer<CChar>?) {
     // Copy borrowed nullable C strings before scheduling work.
     let profile = profileId.map { String(cString: $0) }
     let client = clientUserId.map { String(cString: $0) }
     guard isValidCommunityMemberId(profile, client) else { return }
-    DispatchQueue.main.async {
+    onMainSync {
         communityDataProfileId = profile
         communityDataClientUserId = client
         observingCommunityData = true
+        communityDataObservationId = observationId
         bindCommunityDataObservation()
     }
 }
 
 @_cdecl("OctopusSdkStopObservingCommunityData")
 public func OctopusSdkStopObservingCommunityData() {
-    DispatchQueue.main.async { stopCommunityDataObservation() }
+    onMainSync { stopCommunityDataObservation() }
 }
 
 @_cdecl("OctopusSdkFetchCommunityData")
@@ -911,17 +982,20 @@ private func discardLifecycleUI() async {
 public func OctopusSdkSwitchCommunity(
     requestId: Int32, apiKey: UnsafePointer<Int8>, connectionMode: UnsafePointer<Int8>,
     appManagedFields: UnsafePointer<Int32>, appManagedFieldsCount: Int32,
-    apiServerHost: UnsafePointer<Int8>, apiServerPort: Int32, wrapperVersion: UnsafePointer<Int8>
+    apiServerHost: UnsafePointer<Int8>, apiServerPort: Int32, observationId: Int32, wrapperVersion: UnsafePointer<Int8>
 ) {
     // Copy borrowed C strings/arrays before crossing the asynchronous boundary.
     let key = String(cString: apiKey)
+    communityDataObservationId = observationId
     guard let mode = parseConnectionMode(connectionMode, appManagedFields, appManagedFieldsCount) else {
+        bindCommunityDataObservation()
         sendUnityMessage("OctopusChannel", "OnLifecycleError", "\(requestId)\nCommunity switch requires SSO connection mode.")
         return
     }
     let hostStr = String(cString: apiServerHost)
     let port = Int(apiServerPort)
     let version = String(cString: wrapperVersion)
+    retireTokenRequests()
     Task { @MainActor in
         clearClientPostSession()
         await discardLifecycleUI()
@@ -944,6 +1018,7 @@ public func OctopusSdkSwitchCommunity(
             sendUnityMessage("OctopusChannel", "OnLifecycleResult", "\(requestId)\n")
         } catch {
             // Do not echo exception text that may contain a supplied credential.
+            bindCommunityDataObservation()
             sendUnityMessage("OctopusChannel", "OnLifecycleError", "\(requestId)\nCommunity switch failed.")
         }
     }
@@ -951,7 +1026,8 @@ public func OctopusSdkSwitchCommunity(
 
 @_cdecl("OctopusSdkReset")
 public func OctopusSdkReset(requestId: Int32) {
-    Task { @MainActor in
+    retireTokenRequests()
+    enqueueUserOperation { @MainActor in
         clearClientPostSession()
         stopCommunityDataObservation()
         await discardLifecycleUI()
@@ -967,7 +1043,8 @@ public func OctopusSdkReset(requestId: Int32) {
 
 @_cdecl("OctopusSdkStop")
 public func OctopusSdkStop(requestId: Int32) {
-    Task { @MainActor in
+    retireTokenRequests()
+    enqueueUserOperation { @MainActor in
         clearClientPostSession()
         stopCommunityDataObservation()
         await discardLifecycleUI()
@@ -985,6 +1062,116 @@ public func OctopusSdkStop(requestId: Int32) {
     }
 }
 
+private final class ClientUserTokenTimeoutState: @unchecked Sendable {
+    static let connecting = TaskLocal<ClientUserTokenTimeoutState?>(wrappedValue: nil)
+
+    private let lock = NSLock()
+    private var timedOut = false
+
+    var didTimeOut: Bool { lock.withLock { timedOut } }
+
+    func markTimedOut() {
+        lock.withLock { timedOut = true }
+    }
+}
+
+// Ends the current SSO session on the bridge side, as Android's UserConnections.cancel(): every
+// pending request answers "" now, and a late host reply to one of them is ignored. Returns the
+// generation a provider created for the next session must carry.
+@discardableResult
+private func retireTokenRequests(keepNavigation: Bool = false) -> UInt64 {
+    ComposerPresentation.retire(draftsOnly: keepNavigation)
+    tokenRequestLock.lock()
+    tokenSessionGeneration &+= 1
+    let generation = tokenSessionGeneration
+    let retired = Array(pendingTokenRequests.values)
+    pendingTokenRequests.removeAll()
+    tokenRequestLock.unlock()
+    for pending in retired {
+        pending.timer.cancel()
+        pending.continuation.resume(returning: "")
+    }
+    return generation
+}
+
+private func tokenSessionIsCurrent(_ generation: UInt64) -> Bool {
+    tokenRequestLock.lock()
+    defer { tokenRequestLock.unlock() }
+    return generation == tokenSessionGeneration
+}
+
+private func requestClientUserToken(connectionId: Int32, generation: UInt64) async -> String {
+    // Native refreshes and re-login also use this provider in their own tasks.
+    let timeoutState = ClientUserTokenTimeoutState.connecting.get()
+    return await withCheckedContinuation { continuation in
+        // Register before calling C#, which can reply synchronously with a completed task.
+        tokenRequestLock.lock()
+        guard generation == tokenSessionGeneration else {
+            // A provider kept by native work after its session ended.
+            tokenRequestLock.unlock()
+            continuation.resume(returning: "")
+            return
+        }
+        // Created only once registration is certain: an inactive source must not be released.
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global())
+        nextTokenRequestId &+= 1
+        let requestId = nextTokenRequestId
+        pendingTokenRequests[requestId] = (continuation, timer)
+        timer.schedule(deadline: .now() + clientUserTokenTimeout)
+        timer.setEventHandler {
+            completeTokenRequest(requestId, token: "", timeoutState: timeoutState)
+        }
+        timer.activate()
+        tokenRequestLock.unlock()
+
+        // The reverse callback works while the Unity player loop is paused.
+        let payload = "\(connectionId)\n\(requestId)\n\(timeoutState != nil)"
+        if let cb = tokenRequestCallback {
+            payload.withCString { cb($0) }
+        } else {
+            sendUnityMessage("OctopusChannel", "OnTokenRequested", payload)
+        }
+    }
+}
+
+private func completeTokenRequest(
+    _ requestId: Int32, token: String, timeoutState: ClientUserTokenTimeoutState? = nil
+) {
+    tokenRequestLock.lock()
+    // Whichever of the reply, the timeout and retireTokenRequests takes the entry first resumes
+    // it; the others find nothing. A reply to an unknown, answered or retired id is ignored.
+    guard let pending = pendingTokenRequests.removeValue(forKey: requestId) else {
+        tokenRequestLock.unlock()
+        return
+    }
+    tokenRequestLock.unlock()
+    pending.timer.cancel()
+    timeoutState?.markTimedOut()
+    pending.continuation.resume(returning: token)
+}
+
+// Serialize the native account mutations. Avatar loads run outside this queue so a stalled
+// download never delays logout. A logout submitted during an exchange runs after its writes.
+private let userOperationLock = NSLock()
+private var lastUserOperation: Task<Void, Never>?
+
+private func enqueueUserOperation(_ operation: @escaping @Sendable () async -> Void) {
+    userOperationLock.withLock {
+        let previous = lastUserOperation
+        lastUserOperation = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+}
+
+private func connectAfterLoadingAvatar(_ path: String, _ connect: @escaping @Sendable (Data?) async -> Void) {
+    Task {
+        let picture = await fetchImageData(fromPathOrUrl: path)
+        enqueueUserOperation { await connect(picture) }
+    }
+}
+
 @_cdecl("OctopusSdkConnectUser")
 public func OctopusSdkConnectUser(
     userId: UnsafePointer<Int8>, nickname: UnsafePointer<Int8>, bio: UnsafePointer<Int8>,
@@ -994,8 +1181,11 @@ public func OctopusSdkConnectUser(
     let nicknameStr = String(cString: nickname)
     let bioStr = String(cString: bio)
     let pictureStr = String(cString: picture)
-    Task {
-        let pictureData = await fetchImageData(fromPathOrUrl: pictureStr)
+    let generation = retireTokenRequests(keepNavigation: true)
+    connectAfterLoadingAvatar(pictureStr) { pictureData in
+        // Always signal completion so the Unity-side connect callback resolves.
+        defer { sendUnityMessage("OctopusChannel", "OnConnectUserCompleted", "") }
+        guard tokenSessionIsCurrent(generation) else { return }
         do {
             try await octopus?.connectUser(
                 ClientUser(
@@ -1006,38 +1196,15 @@ public func OctopusSdkConnectUser(
                         picture: pictureData
                     )
                 ),
-                tokenProvider: {
-                    // Loop-independent lane (matches Android requestToken): works during a mid-session
-                    // refresh while Octopus is open and the loop is paused. Reply arrives via
-                    // OctopusSdkSetUserToken, which resumes this continuation.
-                    return await withCheckedContinuation { continuation in
-                        // Register the continuation BEFORE notifying C#. The C# token provider can
-                        // resolve synchronously (e.g. a cached token returned via Task.FromResult), so
-                        // OctopusSdkSetUserToken may fire within cb()/the message dispatch; storing the
-                        // continuation afterwards would resume nil and hang the connect.
-                        //
-                        // Overlap guard: the native SDK serializes token requests, but a mid-session
-                        // refresh raises the chance of overlap. Resume any stale continuation (empty
-                        // token = the superseded request fails gracefully) before storing the new one.
-                        tokenCheckedContinuation?.resume(returning: "")
-                        tokenCheckedContinuation = continuation
-                        if let cb = tokenRequestCallback {
-                            cb()
-                        } else {
-                            sendUnityMessage("OctopusChannel", "OnTokenRequested", "")
-                        }
-                    }
-                }
+                tokenProvider: { await requestClientUserToken(connectionId: 0, generation: generation) }
             )
         } catch {
-            print("Octopus connectUser failed: \(error)")
+            print("[Octopus SDK] ConnectUser failed.")
         }
-        // Always signal completion so the Unity-side connect callback resolves.
-        sendUnityMessage("OctopusChannel", "OnConnectUserCompleted", "")
     }
 }
 
-// Typed connection lane (#168). Legacy completion and its export above remain unchanged.
+// Typed connection lane (#168), with correlated success and failure messages.
 @_cdecl("OctopusSdkConnectUserWithResult")
 public func OctopusSdkConnectUserWithResult(
     requestId: Int32, userId: UnsafePointer<Int8>, nickname: UnsafePointer<Int8>,
@@ -1047,26 +1214,25 @@ public func OctopusSdkConnectUserWithResult(
     let nicknameStr = String(cString: nickname)
     let bioStr = String(cString: bio)
     let pictureStr = String(cString: picture)
-    Task {
-        guard let sdk = octopus else {
-            sendConnectUserFailure(requestId, code: "other", message: "Call initialize() first")
-            return
-        }
-        let pictureData = await fetchImageData(fromPathOrUrl: pictureStr)
+    let generation = retireTokenRequests(keepNavigation: true)
+    guard let sdk = octopus else {
+        sendConnectUserFailure(requestId, code: "other", message: "Call initialize() first")
+        return
+    }
+    connectAfterLoadingAvatar(pictureStr) { pictureData in
+        let timeoutState = ClientUserTokenTimeoutState()
+        let failure: (code: String, message: String)?
         do {
-            try await sdk.connectUser(
-                ClientUser(userId: userIdStr, profile: ClientUser.Profile(
-                    nickname: nicknameStr, bio: bioStr, picture: pictureData)),
-                tokenProvider: {
-                    await withCheckedContinuation { continuation in
-                        tokenCheckedContinuation?.resume(returning: "")
-                        tokenCheckedContinuation = continuation
-                        if let cb = tokenRequestCallback { cb() }
-                        else { sendUnityMessage("OctopusChannel", "OnTokenRequested", "") }
-                    }
-                }
-            )
-            sendUnityMessage("OctopusChannel", "OnConnectUserSucceeded", "\(requestId)\n")
+            try await ClientUserTokenTimeoutState.connecting.withValue(timeoutState) {
+                // Native connect can store the user before it asks the bridge for a token.
+                guard tokenSessionIsCurrent(generation) else { return }
+                try await sdk.connectUser(
+                    ClientUser(userId: userIdStr, profile: ClientUser.Profile(
+                        nickname: nicknameStr, bio: bioStr, picture: pictureData)),
+                    tokenProvider: { await requestClientUserToken(connectionId: requestId, generation: generation) }
+                )
+            }
+            failure = nil
         } catch let error as OctopusConnectUserError {
             let code: String
             let message: String
@@ -1089,50 +1255,61 @@ public func OctopusSdkConnectUserWithResult(
                 code = "other"
                 message = redactedNativeErrorMessage("ConnectUser failed.", error)
             }
-            sendConnectUserFailure(requestId, code: code, message: message)
+            failure = (code, message)
         } catch {
-            sendConnectUserFailure(requestId, code: "other", message: redactedNativeErrorMessage("ConnectUser failed.", error))
+            failure = ("other", redactedNativeErrorMessage("ConnectUser failed.", error))
+        }
+        // The native SDK can fall back to a guest after receiving an empty token, so a connection
+        // whose session ended meanwhile reports one error rather than that fallback's success,
+        // with Android's message.
+        if !tokenSessionIsCurrent(generation) {
+            sendConnectUserFailure(
+                requestId, code: "other", message: "ConnectUser cancelled because the session changed."
+            )
+        } else if timeoutState.didTimeOut {
+            sendConnectUserFailure(
+                requestId, code: "missingToken",
+                message: "The token provider did not reply within 60 seconds.", tokenTimedOut: true
+            )
+        } else if let failure = failure {
+            sendConnectUserFailure(requestId, code: failure.code, message: failure.message)
+        } else {
+            sendUnityMessage("OctopusChannel", "OnConnectUserSucceeded", "\(requestId)\n")
         }
     }
 }
 
-private func sendConnectUserFailure(_ requestId: Int32, code: String, message: String) {
-    let data = try? JSONSerialization.data(withJSONObject: ["code": code, "message": message])
+private func sendConnectUserFailure(_ requestId: Int32, code: String, message: String, tokenTimedOut: Bool = false) {
+    var payload: [String: Any] = ["code": code, "message": message]
+    if tokenTimedOut { payload["tokenTimedOut"] = true }
+    let data = try? JSONSerialization.data(withJSONObject: payload)
     let json = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     sendUnityMessage("OctopusChannel", "OnConnectUserFailed", "\(requestId)\n\(json)")
 }
 
 @_cdecl("OctopusSdkDisconnectUser")
-public func OctopusSdkDisconnectUser() {
-    octopus?.disconnectUser()
-    Task {
-        sendUnityMessage("OctopusChannel", "OnDisconnectUserCompleted", "")
+public func OctopusSdkDisconnectUser(requestId: Int32) {
+    retireTokenRequests(keepNavigation: true)
+    let sdk = octopus
+    enqueueUserOperation {
+        do {
+            try await sdk?.disconnectUser()
+            sendUnityMessage("OctopusChannel", "OnDisconnectUserCompleted", "\(requestId)\n")
+        } catch {
+            sendUnityMessage("OctopusChannel", "OnDisconnectUserCompleted", "\(requestId)\nDisconnect failed.")
+        }
     }
 }
 
 @_cdecl("OctopusSdkSetUserToken")
-public func OctopusSdkSetUserToken(token: UnsafePointer<Int8>) {
-    let tokenStr = String(cString: token)
-    tokenCheckedContinuation?.resume(returning: tokenStr)
-    tokenCheckedContinuation = nil
+public func OctopusSdkSetUserToken(requestId: Int32, token: UnsafePointer<Int8>) {
+    completeTokenRequest(requestId, token: String(cString: token))
 }
 
 @_cdecl("OctopusSdkSetBridgeShareSignature")
-public func OctopusSdkSetBridgeShareSignature(token: UnsafePointer<Int8>) {
-    // Success path only: C# routes empty/null/failed results through OctopusSdkFailBridgeShareSignature
-    // (which resumes with nil), so tokenStr is always a real JWT here.
-    let tokenStr = String(cString: token)
-    bridgeShareSignContinuation?.resume(returning: tokenStr)
-    bridgeShareSignContinuation = nil
-}
-
-@_cdecl("OctopusSdkFailBridgeShareSignature")
-public func OctopusSdkFailBridgeShareSignature() {
-    // Host couldn't sign -> nil: the SDK sends the post unsigned and the server decides (published
-    // where member pictures are allowed, refused with the editor's error where they are not), as on
-    // Android, where the bridge maps the same empty reply to a null token.
-    bridgeShareSignContinuation?.resume(returning: nil)
-    bridgeShareSignContinuation = nil
+public func OctopusSdkSetBridgeShareSignature(requestId: UnsafePointer<CChar>, token: UnsafePointer<CChar>) {
+    let value = String(cString: token)
+    ComposerPresentation.reply(String(cString: requestId), token: value.isEmpty ? nil : value)
 }
 
 @_cdecl("OctopusSdkOverrideDefaultLocale")
@@ -1213,6 +1390,7 @@ private func orientationMask(from o: UIInterfaceOrientation) -> UIInterfaceOrien
 // including the SDK dismissing itself (OctopusHomeScreen calls presentationMode.dismiss()), which
 // never routes through OctopusSdkClose. viewDidAppear/viewDidDisappear fire once per present/dismiss.
 final class OctopusHostingController: UIHostingController<AnyView> {
+    fileprivate weak var composer: ComposerPresentation?
     // Unity uses controller-based status bars. Leave the style with SwiftUI's navigation and
     // media controllers so their per-screen appearance can override the SDK's resolved theme.
     override var prefersStatusBarHidden: Bool { false }
@@ -1237,6 +1415,9 @@ final class OctopusHostingController: UIHostingController<AnyView> {
     }
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        if let composer, isBeingDismissed || presentingViewController == nil {
+            ComposerPresentation.retire(composer)
+        }
         restoreOrientationIfNeeded()
         OctopusUnityResume()
     }
@@ -1439,7 +1620,8 @@ private func resolveColorScheme(useDark: Bool) -> OctopusTheme.Colors {
 }
 
 @_cdecl("OctopusSdkRegisterNotificationsToken")
-public func OctopusSdkRegisterNotificationsToken(token: UnsafePointer<Int8>) {
+public func OctopusSdkRegisterNotificationsToken(token: UnsafePointer<Int8>?) {
+    guard let token, token.pointee != 0 else { return }
     let tokenStr = String(cString: token)
     octopus?.set(notificationDeviceToken: tokenStr)
 }
@@ -2131,7 +2313,7 @@ private func sendRefreshEntitlementsError(_ requestId: Int32, _ type: String, _ 
 // MARK: - Debug/QA configuration (#165)
 // Overrides are synchronous. Unity's main thread is normally the iOS main thread;
 // marshal other callers synchronously to satisfy the native SDK's MainActor contract.
-private func applyDebugConfigOverride(_ action: @escaping @MainActor () -> Void) {
+private func onMainSync(_ action: @escaping @MainActor () -> Void) {
     if Thread.isMainThread {
         MainActor.assumeIsolated { action() }
     } else {
@@ -2165,7 +2347,7 @@ public func OctopusSdkDebugOverrideProfileFieldsLock(json: UnsafePointer<CChar>)
         lock = ProfileFieldsLock(nickname: nickname, avatar: avatar, bio: bio)
     }
     let mapped = lock
-    applyDebugConfigOverride { octopus?.debugOverrideProfileFieldsLock(mapped) }
+    onMainSync { octopus?.debugOverrideProfileFieldsLock(mapped) }
 }
 
 @_cdecl("OctopusSdkDebugOverrideContentOptions")
@@ -2182,7 +2364,7 @@ public func OctopusSdkDebugOverrideContentOptions(json: UnsafePointer<CChar>) {
             comment: ContentOptions.CommentOptions(enablePictures: $0["commentEnablePictures"] as? Bool ?? true),
             reply: ContentOptions.ReplyOptions(enablePictures: $0["replyEnablePictures"] as? Bool ?? true))
     }
-    applyDebugConfigOverride { octopus?.debugOverrideContentOptions(options) }
+    onMainSync { octopus?.debugOverrideContentOptions(options) }
 }
 
 @_cdecl("OctopusSdkDebugOverrideTermsAcceptanceMode")
@@ -2195,7 +2377,7 @@ public func OctopusSdkDebugOverrideTermsAcceptanceMode(mode: UnsafePointer<CChar
     case "explicitSingleCheckbox": mapped = .explicitSingleCheckbox
     default: return
     }
-    applyDebugConfigOverride { octopus?.debugOverrideTermsAcceptanceMode(mapped) }
+    onMainSync { octopus?.debugOverrideTermsAcceptanceMode(mapped) }
 }
 
 @_cdecl("OctopusSdkDebugOverrideExposeClientUserId")
@@ -2207,7 +2389,7 @@ public func OctopusSdkDebugOverrideExposeClientUserId(enabled: UnsafePointer<CCh
     case "false": mapped = false
     default: return
     }
-    applyDebugConfigOverride { octopus?.debugOverrideExposeClientUserId(mapped) }
+    onMainSync { octopus?.debugOverrideExposeClientUserId(mapped) }
 }
 
 @_cdecl("OctopusSdkDebugOverrideForceNicknameChoice")
@@ -2219,7 +2401,7 @@ public func OctopusSdkDebugOverrideForceNicknameChoice(enabled: UnsafePointer<CC
     case "false": mapped = false
     default: return
     }
-    applyDebugConfigOverride { octopus?.debugOverrideForceNicknameChoice(mapped) }
+    onMainSync { octopus?.debugOverrideForceNicknameChoice(mapped) }
 }
 
 private func debugConsentTexts(_ object: [String: Any]) -> ConsentTexts? {
@@ -2260,7 +2442,7 @@ public func OctopusSdkDebugOverrideConsentTexts(json: UnsafePointer<CChar>) {
         guard let object = debugConfigObject(json), let texts = debugConsentTexts(object) else { return }
         mapped = texts
     }
-    applyDebugConfigOverride { octopus?.debugOverrideConsentTexts(mapped) }
+    onMainSync { octopus?.debugOverrideConsentTexts(mapped) }
 }
 
 @_cdecl("OctopusSdkDebugGetCommunityConfig")

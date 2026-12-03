@@ -46,11 +46,11 @@ public partial class OctopusSDK
         // Loop-independent bridge-share signature request (Lane A). Runs the host SignBridgeShare
         // callback on this JNI/background thread; the JWT returns to native via SetBridgeShareSignature
         // -> Bridge.setBridgeShareSignature.
-        public void requestBridgeShareSignature(string fingerprint)
+        public void requestBridgeShareSignature(string payload)
         {
             try
             {
-                OctopusSDK.TriggerBridgeShareSign(fingerprint);
+                OctopusSDK.RequestBridgeShareSignature(payload);
             }
             catch (System.Exception e)
             {

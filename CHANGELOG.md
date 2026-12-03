@@ -6,6 +6,60 @@ section when a release is cut (format inspired by
 
 ## Unreleased
 
+## 1.16.1 — 2026-12-03
+
+Patch on the 1.16 line: the Android native SDK 1.16.1 patch, which keeps a community visit in
+one session when a default locale is set, a 60-second deadline on SSO token requests (see
+`### Changed`), and fixes to connection, disconnection, token and bridge-share requests, stop and
+community switch on both platforms. No C# API change. Native
+SDKs: Android 1.16.0 → 1.16.1, iOS 1.16.0 unchanged; bridge AAR rebuilt against Android 1.16.1
+(identical). Unity 2019.4 minimum unchanged. Legacy `OctopusCommunitySDK.unitypackage` for this
+version was generated from the source tree without the Unity Editor
+(`Scripts/build_legacy_package_nounity.py`), not import-tested in a scratch project before the
+cut. UPM remains the reference install path.
+
+### Changed
+- android: Native Android SDK 1.16.0 → 1.16.1 (patch, no API change; iOS stays on 1.16.0).
+- android + ios: SSO token requests now have a deadline. A request your token provider leaves
+  unanswered for 60 seconds is treated as a missing token: the callback overload of
+  `ConnectUser` reports `OctopusClientUserErrorCode.MissingToken`, and the `Task` overload
+  faults with an `InvalidOperationException`. This replaces the 1.16.0 behaviour, where token requests, including an
+  interactive login, waited without a deadline. Sign the player in to your app before calling
+  `ConnectUser`, and have the token provider only fetch the token from your backend: it must be
+  able to answer while the community UI is open. Use `System.Net.Http` and avoid
+  `UnityWebRequest` or waiting for the Unity main thread. See the
+  [token provider guidance](README.md#quickstart).
+
+### Fixed
+- android: With `OctopusSDK.OverrideDefaultLocale` set, opening the community no longer splits
+  the visit into two sessions (a `SessionStoppedEvent` followed by a second
+  `SessionStartedEvent` with no user action) nor resets the screen's state. Applying or
+  changing the locale now only redraws the screen (Android SDK 1.16.1).
+- ios: Replacing a community-data observation drops delayed snapshots from the previous member.
+  A member the app starts observing while `SwitchCommunity` runs keeps receiving
+  `OnCommunityDataChanged` once the switch ends.
+- runtime: Registering a null or empty notification token leaves the existing token in place.
+- android: Stopping the SDK clears the cached profile, community access and badge. A late
+  badge refresh is ignored, and a disconnection after stop reports an error to its caller.
+  A community switch refused by the native SDK now invokes the error callback.
+- android + ios: Concurrent `DisconnectUser()` calls share one native request.
+- android: Restoring the community screen after rotation keeps its navigation history without
+  opening the requested destination twice. Older Android versions now require a signature permission
+  to send the close-screen broadcast. Failed URL opens omit the link from device logs.
+- ios: Overlapping SSO token requests, such as a connection and a session refresh, no longer
+  answer each other with an empty token. Each request now waits for its own reply, still
+  bounded by the same 60 seconds. As on Android, initializing, connecting, disconnecting,
+  resetting, stopping or switching community now cancels pending token requests, and a late
+  reply to a cancelled request is ignored. A connection interrupted this way now fails
+  instead of reporting success: with "ConnectUser cancelled because the session changed.",
+  or with your token provider's own error when it had already failed. A session that ends while
+  its avatar is loading now skips the native connection.
+- ios: Disconnecting during a host-initiated SSO connection waits for the in-flight exchange
+  and native logout before reporting completion.
+- android + ios: A late bridge-share signature can only complete the request for its original editor.
+  Signature requests expire after 60 seconds.
+- ios: Closing a draft or switching community while its images load discards the pending editor.
+
 ## 1.16.0 — 2026-11-19
 
 Minor release on native SDKs 1.16.0 (Android 1.15.3 → 1.16.0, iOS 1.15.1 → 1.16.0). New: up to 10

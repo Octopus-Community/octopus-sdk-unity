@@ -43,6 +43,53 @@ public class OctopusMockAuthTests
         Assert.AreEqual("", call.Value.Args[1], "null nickname should be coalesced to empty string");
     }
 
+    [TestCase("")]
+    [TestCase("Disconnect failed.")]
+    public void OverlappingDisconnectsShareNativeCompletionAndCanRetry(string error)
+    {
+        var go = new GameObject("DisconnectTestChannel");
+        var channel = go.AddComponent<OctopusSDK.OctopusChannel>();
+        try
+        {
+            int calls = 0;
+            int requestId = 0;
+            var first = OctopusSDK.BeginDisconnect(id => { calls++; requestId = id; });
+            var second = OctopusSDK.BeginDisconnect(id => calls++);
+            Assert.AreSame(first, second);
+            Assert.AreEqual(1, calls);
+            channel.OnDisconnectUserCompleted(requestId + "\n" + error);
+            channel.OnDisconnectUserCompleted(requestId + "\n" + error);
+            if (error.Length == 0) Assert.AreEqual(TaskStatus.RanToCompletion, first.Status);
+            else Assert.AreEqual(error, first.Exception.InnerException.Message);
+            Assert.IsTrue(OctopusSDK.DisconnectUser().IsCompleted);
+        }
+        finally
+        {
+            Object.DestroyImmediate(go);
+        }
+    }
+
+    [Test]
+    public void ConnectBetweenDisconnectsDispatchesAgainAndCorrelatesReversedReplies()
+    {
+        int oldId = 0, newId = 0;
+        var oldLogout = OctopusSDK.BeginDisconnect(id => oldId = id);
+        OctopusSDK.ConnectUser("user", "", "", "", () => Task.FromResult("dummy"));
+        var newLogout = OctopusSDK.BeginDisconnect(id => newId = id);
+        Assert.AreNotEqual(oldId, newId);
+        var go = new GameObject("DisconnectChannel");
+        try
+        {
+            var channel = go.AddComponent<OctopusSDK.OctopusChannel>();
+            channel.OnDisconnectUserCompleted(newId + "\n");
+            Assert.IsTrue(newLogout.IsCompleted);
+            Assert.IsFalse(oldLogout.IsCompleted);
+            channel.OnDisconnectUserCompleted(oldId + "\nold failure");
+            Assert.AreEqual("old failure", oldLogout.Exception.InnerException.Message);
+        }
+        finally { Object.DestroyImmediate(go); }
+    }
+
     [Test]
     public void DisconnectUser_Completes()
     {

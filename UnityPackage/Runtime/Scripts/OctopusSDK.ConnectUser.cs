@@ -8,9 +8,9 @@ public partial class OctopusSDK
     private static Func<Task<string>> TokenProvider;
     /// <summary>
     /// Connects a user. Connection and token provider failures fault the returned Task with
-    /// InvalidOperationException. Token requests wait for the host provider without a deadline,
-    /// including interactive login. On Android, stopping or replacing the SDK session cancels
-    /// pending token requests. A null provider faults with InvalidOperationException ("A token
+    /// InvalidOperationException. Unanswered token requests are treated as missing after 60 seconds.
+    /// Stopping or replacing the SDK session cancels pending token requests.
+    /// A null provider faults with InvalidOperationException ("A token
     /// provider is required"); use the callback overload for typed error codes. Await the Task;
     /// never block the main thread on it, since on iOS the native result arrives through a Unity message.
     /// <paramref name="tokenProvider"/> mints a fresh client token on demand from
@@ -39,27 +39,29 @@ public partial class OctopusSDK
         return completion.Task;
     }
 
-    // Payload on Android: connection id, newline, token request id. iOS keeps its empty payload.
-    private static async void TriggerOnTokenRequested(string payload = "")
+    // The bridges send the connection id, token request id and whether the request
+    // belongs to the initial connection, each separated by a newline.
+    private static async void TriggerOnTokenRequested(string payload)
     {
-        int tokenRequestId = 0;
-        Func<Task<string>> provider = TokenProvider;
-#if UNITY_ANDROID && !UNITY_EDITOR
+        if (string.IsNullOrEmpty(payload)) return;
+        string[] fields = payload.Split('\n');
         int connectionId;
-        string tokenId;
-        if (string.IsNullOrEmpty(payload) || !SplitRequest(payload, out connectionId, out tokenId)
-            || !int.TryParse(tokenId, out tokenRequestId) || tokenRequestId <= 0) return;
-        provider = TokenProviderForConnection(connectionId);
-#endif
+        int tokenRequestId;
+        bool connecting;
+        if (fields.Length != 3 || !int.TryParse(fields[0], out connectionId)
+            || !int.TryParse(fields[1], out tokenRequestId) || !bool.TryParse(fields[2], out connecting)) return;
+        Func<Task<string>> provider = TokenProviderForConnection(connectionId);
         string token = "";
         try
         {
-            if (provider != null) token = await provider().ConfigureAwait(false) ?? "";
+            // Release the native callback before running host code, including any work
+            // the provider does synchronously before returning its task.
+            if (provider != null)
+                token = await Task.Run(() => GetTokenForRequest(connectionId, provider, connecting)).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            // Always answer, including a synchronous provider throw. Never let async void throw
-            // into the host process or leave the native coroutine suspended.
+            // A failure to schedule the provider still answers the native request.
         }
         try
         {
@@ -80,7 +82,7 @@ public partial class OctopusSDK
             plugin.CallStatic("setUserTokenForRequest", tokenRequestId, token);
         }
 #elif UNITY_IOS && !UNITY_EDITOR
-        OctopusSdkSetUserToken(token);
+        OctopusSdkSetUserToken(tokenRequestId, token);
 #endif
     }
 
@@ -103,6 +105,6 @@ public partial class OctopusSDK
     private static extern void OctopusSdkConnectUser(string userId, string nickname, string bio, string picture);
 
     [DllImport("__Internal")]
-    private static extern void OctopusSdkSetUserToken(string token);
+    private static extern void OctopusSdkSetUserToken(int requestId, string token);
 #endif
 }

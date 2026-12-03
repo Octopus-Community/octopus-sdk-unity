@@ -32,28 +32,40 @@ public partial class OctopusSDK
         OctopusInitializationOptions options)
     {
         if (mode == null) throw new System.ArgumentNullException("mode");
+        StartDisconnectSession();
         TokenProvider = null;
         OctopusChannel.Initialize();
         OctopusMainThread.EnsureExists();
+#if !UNITY_ANDROID && !UNITY_EDITOR
         ResetProfileObservation();
+#endif
+        SetBridgeShareSigner(null);
         ClearClientPostSession();
         ResetCommunityDataState(false);
         string host = apiServerHost ?? "";
         string initializationOptionsJson = InitializationOptionsToJson(options);
 #if UNITY_EDITOR
+        ReplaceSessionSnapshots(NextSnapshotGeneration());
         MockBackend.Initialize(apiKey, mode, initializationOptionsJson);
 #elif UNITY_ANDROID
         using (AndroidJavaClass plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
         {
-            plugin.CallStatic("initialize", apiKey, mode.Mode, mode.AppManagedFieldsAsIntArray, host, apiServerPort, Version);
+            InitializeSessionSnapshots(generation => plugin.CallStatic<int>("initialize", apiKey, mode.Mode,
+                mode.AppManagedFieldsAsIntArray, host, apiServerPort, generation, Version));
         }
         RegisterBridgeListener();
 #elif UNITY_IOS
         RegisterIosBridgeCallbacks();
         OctopusSdkInitialize(apiKey, mode.Mode, mode.AppManagedFieldsAsIntArray, mode.AppManagedFieldsAsIntArray.Length,
-            host, apiServerPort, initializationOptionsJson, Version);
+            host, apiServerPort, initializationOptionsJson, _communityDataGeneration, Version);
 #endif
         SetUnityTheme();
+    }
+
+    internal static void InitializeSessionSnapshots(System.Func<int, int> initialize)
+    {
+        int activeGeneration = initialize(NextSnapshotGeneration());
+        ReplaceSessionSnapshots(activeGeneration);
     }
 
     internal static string InitializationOptionsToJson(OctopusInitializationOptions options)
@@ -70,9 +82,11 @@ public partial class OctopusSDK
     public partial class OctopusChannel : MonoBehaviour
     {
         public const string OctopusChannelName = "OctopusChannel";
+        private static volatile bool _channelReady;
+
         public static void Initialize()
         {
-            if (UnityEngine.Object.FindObjectOfType<OctopusChannel>() != null) return;
+            if (_channelReady || UnityEngine.Object.FindObjectOfType<OctopusChannel>() != null) return;
             new GameObject(OctopusChannelName).AddComponent<OctopusChannel>();
         }
 
@@ -80,12 +94,14 @@ public partial class OctopusSDK
         {
             DontDestroyOnLoad(gameObject);
             gameObject.name = OctopusChannelName;
+            _channelReady = true;
         }
+        void OnDestroy() { _channelReady = false; }
     }
 
 #if UNITY_IOS && !UNITY_EDITOR
     [DllImport("__Internal")]
     private static extern void OctopusSdkInitialize(string apiKey, string mode, int[] appManagedFields,
-        int appManagedFieldsLength, string apiServerHost, int apiServerPort, string initializationOptionsJson, string wrapperVersion);
+        int appManagedFieldsLength, string apiServerHost, int apiServerPort, string initializationOptionsJson, int observationId, string wrapperVersion);
 #endif
 }

@@ -34,7 +34,7 @@ hosted backend, a few lines of C#.
 | Android build | Compile SDK (Target API Level) 36 and Android Gradle Plugin 8.9.1 (the native Android SDK compiles against API 36) |
 | iOS | 13.0 |
 | Dependency | [External Dependency Manager for Unity](https://github.com/googlesamples/unity-jar-resolver) (resolves the native Android SDK) |
-| Native SDKs | Android 1.16.0, iOS 1.16.0 (added as a Swift package at Xcode export) |
+| Native SDKs | Android 1.16.1, iOS 1.16.0 (added as a Swift package at Xcode export) |
 
 **iOS unload/quit guard.** The SDK blocks its player pause/resume helpers after Unity's unload
 notification. The block is cleared when the host's
@@ -54,12 +54,12 @@ helpers; the app-termination guard remains in place.
 {
   "dependencies": {
     "com.google.external-dependency-manager": "https://github.com/googlesamples/unity-jar-resolver.git?path=upm#v1.2.187",
-    "com.octopuscommunity.octopus_sdk_for_unity": "https://github.com/Octopus-Community/octopus-sdk-unity.git?path=UnityPackage#v1.16.0"
+    "com.octopuscommunity.octopus_sdk_for_unity": "https://github.com/Octopus-Community/octopus-sdk-unity.git?path=UnityPackage#v1.16.1"
   }
 }
 ```
 
-Replace `v1.16.0` with the [latest release](https://github.com/Octopus-Community/octopus-sdk-unity/releases/latest)
+Replace `v1.16.1` with the [latest release](https://github.com/Octopus-Community/octopus-sdk-unity/releases/latest)
 tag. Without the `#v…` suffix the URL tracks this repo's `main` branch.
 
 **Legacy `.unitypackage`.** Import the
@@ -89,9 +89,10 @@ public class Community : MonoBehaviour
 }
 ```
 
-The token provider can run on a background thread while the game loop is paused: fetch with
-`System.Net.Http`, not `UnityWebRequest`. Backend side:
-[SSO setup](https://doc.octopuscommunity.com/SDK/sso) and
+The token provider can run on a background thread while the game loop is paused. Fetch with
+`System.Net.Http` and avoid `UnityWebRequest` or continuations that wait for the Unity main thread.
+An unanswered token request is treated as a missing token after a fixed **60 s**.
+See [SSO setup](https://doc.octopuscommunity.com/SDK/sso) and
 [JWT generation](https://doc.octopuscommunity.com/backend/jwt/generate_jwt).
 
 If your app manages its iOS audio session, pass initialization options:
@@ -125,6 +126,22 @@ The existing initialization overload keeps the default behavior.
 
 Both need an API key. Request a sandbox community through the form on
 [octopuscommunity.com](https://www.octopuscommunity.com); the key arrives within 24 hours.
+
+## Reading this SDK with an AI assistant
+
+The Unity SDK sources are public, and every file has an absolute URL your coding assistant
+can open, including assistants that only follow links they have already seen (claude.ai,
+ChatGPT):
+
+- [Source index for this SDK](https://doc.octopuscommunity.com/source-index/unity.md) — entry
+  points first, then one page per directory with a plain-text URL for every source file, pinned
+  to the latest indexed release.
+- [Documentation index](https://doc.octopuscommunity.com/llms.txt) — every guide page as Markdown.
+
+Paste one of these URLs into the conversation to point the assistant at the code. Assistants with a
+shell (Claude Code, Codex, Cursor, Copilot) can also clone this repository or read the package
+sources on your machine: the Unity package cache,
+`Library/PackageCache/com.octopuscommunity.octopus_sdk_for_unity@<hash>/`, in your project.
 
 ## Links
 

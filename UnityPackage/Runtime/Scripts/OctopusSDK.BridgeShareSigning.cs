@@ -5,79 +5,75 @@ using UnityEngine;
 
 public partial class OctopusSDK
 {
-    // The host's signing callback for the CURRENT create-post session, captured by
-    // OpenCreatePost. Stays in C# — never marshalled; only the fingerprint (native->C#) and
-    // the JWT (C#->native) cross the boundary, over the same loop-independent lane as the
-    // token request.
-    private static Func<string, Task<string>> _activeBridgeShareSigner;
-
-    internal static void StashActiveBridgeShareSigner(OctopusPrefilledPost prefilled)
+    // Reverse callbacks can arrive while the player loop is paused, on another thread.
+    private sealed class BridgeShareSigner
     {
-        _activeBridgeShareSigner = prefilled?.SignBridgeShare;
+        internal readonly string Id = Guid.NewGuid().ToString("N");
+        internal readonly Func<string, Task<string>> Sign;
+
+        internal BridgeShareSigner(Func<string, Task<string>> sign)
+        {
+            Sign = sign;
+        }
     }
 
-    // Invoked when the native SDK needs a signature for a gated image (mid-session, loop
-    // paused). async void mirrors TriggerOnTokenRequested: its continuation runs off the
-    // Unity main thread, so it completes while the player loop is suspended. Callers (the
-    // Android proxy / iOS MonoPInvokeCallback) wrap this in try/catch for isolation.
-    private static async void TriggerBridgeShareSign(string fingerprint)
+    private static volatile BridgeShareSigner _activeBridgeShareSigner;
+
+    internal static string SetBridgeShareSigner(OctopusPrefilledPost prefilled)
     {
+        var signer = prefilled?.SignBridgeShare == null ? null : new BridgeShareSigner(prefilled.SignBridgeShare);
+#if UNITY_EDITOR
+        Mock.RetireBridgeShareRequest();
+#endif
+        _activeBridgeShareSigner = signer;
+        return signer?.Id ?? "";
+    }
+
+    // Wire format: editor id, request id, and the unmodified fingerprint, separated by newlines.
+    internal static void RequestBridgeShareSignature(string payload)
+    {
+        // Host code may block before it even returns a Task. Free the native callback so its
+        // timeout and cancellation handlers can complete independently of the host.
+        Task.Run(() => TriggerBridgeShareSign(payload));
+    }
+
+    private static async Task TriggerBridgeShareSign(string payload)
+    {
+        var fields = payload?.Split(new[] { '\n' }, 3);
+        if (fields == null || fields.Length != 3) return;
+        var signer = _activeBridgeShareSigner;
         string jwt = null;
-        bool failed = _activeBridgeShareSigner == null;
-        if (!failed)
+        if (signer != null && signer.Id == fields[0])
         {
             try
             {
-                jwt = await _activeBridgeShareSigner.Invoke(fingerprint);
+                jwt = await signer.Sign(fields[2]).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                UnityEngine.Debug.LogException(e);
-                failed = true;
+                Debug.LogException(e);
             }
         }
-        // A valid JWT signs the post. Any failure (no signer, the host threw, or an empty result)
-        // tells native the host could NOT sign, and both platforms then send the post unsigned: the
-        // server publishes it where the community allows member pictures and refuses it, with the
-        // editor's error, where it does not. Native always gets a reply, so the publish never hangs.
-        if (failed || string.IsNullOrEmpty(jwt))
-            FailBridgeShareSignature();
-        else
-            SetBridgeShareSignature(jwt);
+        try { SetBridgeShareSignature(fields[1], jwt ?? ""); }
+        catch (Exception)
+        {
+            // A disappearing native transport is covered by the request timeout.
+            Debug.LogWarning("[Octopus SDK] Could not deliver the bridge-share signature.");
+        }
     }
 
-    // Success: hand the JWT to native (iOS resumes the sign closure returning it; Android completes
-    // its provider deferred with it).
-    private static void SetBridgeShareSignature(string jwt)
+    private static void SetBridgeShareSignature(string requestId, string jwt)
     {
 #if UNITY_EDITOR
-        Mock.RecordBridgeShareSignature(jwt);
+        Mock.RecordBridgeShareSignature(requestId, jwt);
 #elif UNITY_ANDROID
         EnsureJniAttached();
-        using (AndroidJavaClass plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
+        using (var plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
         {
-            plugin.CallStatic("setBridgeShareSignature", jwt);
+            plugin.CallStatic("setBridgeShareSignature", requestId, jwt);
         }
 #elif UNITY_IOS
-        OctopusSdkSetBridgeShareSignature(jwt);
-#endif
-    }
-
-    // Failure: signal "couldn't sign". Both platforms answer the native token provider with null,
-    // the SDK's "send unsigned" value: iOS resumes the sign closure with nil, Android maps the empty
-    // string to null.
-    private static void FailBridgeShareSignature()
-    {
-#if UNITY_EDITOR
-        Mock.RecordBridgeShareSignatureFailed();
-#elif UNITY_ANDROID
-        EnsureJniAttached();
-        using (AndroidJavaClass plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
-        {
-            plugin.CallStatic("setBridgeShareSignature", "");
-        }
-#elif UNITY_IOS
-        OctopusSdkFailBridgeShareSignature();
+        OctopusSdkSetBridgeShareSignature(requestId, jwt);
 #endif
     }
 
@@ -94,9 +90,6 @@ public partial class OctopusSDK
 
 #if UNITY_IOS && !UNITY_EDITOR
     [DllImport("__Internal")]
-    private static extern void OctopusSdkSetBridgeShareSignature(string jwt);
-
-    [DllImport("__Internal")]
-    private static extern void OctopusSdkFailBridgeShareSignature();
+    private static extern void OctopusSdkSetBridgeShareSignature(string requestId, string jwt);
 #endif
 }

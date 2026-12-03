@@ -37,8 +37,8 @@ public partial class OctopusSDK
     /// the SDK retains one token provider for the session. Profile strings may be null.
     /// The provider must use loop-independent I/O and may run on a background thread, including
     /// during later token refreshes. Empty tokens fail with MissingToken; provider exceptions use Other.
-    /// Token requests wait for the host provider without a deadline, including interactive login.
-    /// On Android, stopping or replacing the SDK session cancels pending token requests.
+    /// Unanswered token requests are treated as missing after 60 seconds.
+    /// Stopping or replacing the SDK session cancels pending token requests.
     /// Callbacks run on a subsequent Unity update and wait while native UI pauses the game.
     /// Unclassified native and transport failures use Other. Android classifies the first validation error.</summary>
     public static void ConnectUser(string userId, string nickname, string bio, string picture,
@@ -65,17 +65,19 @@ public partial class OctopusSDK
                 OctopusClientUserErrorCode.MissingToken, "A token provider is required"));
             return;
         }
+        StartDisconnectSession();
+        SetBridgeShareSigner(null);
         // Retained for native refresh requests after the initial connect, just like the legacy API.
-        Func<Task<string>> provider = () => GetConnectUserToken(id, tokenProvider);
         lock (_tokenProviderLock)
         {
-            TokenProvider = provider;
+            TokenProvider = tokenProvider;
             _tokenProviderConnectionId = id;
         }
         try
         {
 #if UNITY_EDITOR
-            MockBackend.ConnectUserWithResult(id, userId, nickname ?? "", bio ?? "", picture ?? "", provider);
+            MockBackend.ConnectUserWithResult(id, userId, nickname ?? "", bio ?? "", picture ?? "",
+                () => GetTokenForRequest(id, tokenProvider, true));
 #elif UNITY_ANDROID
             using (var plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
             {
@@ -94,18 +96,20 @@ public partial class OctopusSDK
         }
     }
 
-    private static async Task<string> GetConnectUserToken(int id, Func<Task<string>> provider)
+    internal static async Task<string> GetTokenForRequest(int id, Func<Task<string>> provider, bool connecting)
     {
         try
         {
             string token = await provider().ConfigureAwait(false);
             if (!string.IsNullOrEmpty(token)) return token;
-            RecordConnectUserTokenError(id, new OctopusClientUserError(
-                OctopusClientUserErrorCode.MissingToken, "The token provider returned no token"));
+            if (connecting)
+                RecordConnectUserTokenError(id, new OctopusClientUserError(
+                    OctopusClientUserErrorCode.MissingToken, "The token provider returned no token"));
         }
         catch (Exception e)
         {
-            RecordConnectUserTokenError(id, new OctopusClientUserError(OctopusClientUserErrorCode.Other, e.Message));
+            if (connecting)
+                RecordConnectUserTokenError(id, new OctopusClientUserError(OctopusClientUserErrorCode.Other, e.Message));
         }
         // Always answer native so a failed provider cannot strand its continuation.
         return "";
@@ -128,13 +132,14 @@ public partial class OctopusSDK
         return id;
     }
 
-    internal static void CompleteConnectUser(int id, OctopusClientUserError error)
+    internal static void CompleteConnectUser(int id, OctopusClientUserError error, bool tokenTimedOut = false)
     {
         ConnectUserCallbacks callbacks;
         if (!_connectUserCallbacks.TryRemove(id, out callbacks)) return;
         // Wait for native completion even when token acquisition failed: iOS can connect as a
         // guest after an empty token. That fallback must not report success for the requested user.
-        error = callbacks.TokenError ?? error;
+        // Native already settled a timed-out request. A late provider error cannot replace it.
+        if (!tokenTimedOut) error = callbacks.TokenError ?? error;
         Action complete = () =>
         {
             if (error == null) callbacks.Success?.Invoke();
@@ -151,7 +156,9 @@ public partial class OctopusSDK
         int id;
         string json;
         if (string.IsNullOrEmpty(payload) || !SplitRequest(payload, out id, out json) || id <= 0) return;
-        CompleteConnectUser(id, failed ? OctopusClientUserErrorParsing.FromJson(json) : null);
+        bool tokenTimedOut = false;
+        var error = failed ? OctopusClientUserErrorParsing.FromJson(json, out tokenTimedOut) : null;
+        CompleteConnectUser(id, error, tokenTimedOut);
     }
 
     public partial class OctopusChannel : MonoBehaviour

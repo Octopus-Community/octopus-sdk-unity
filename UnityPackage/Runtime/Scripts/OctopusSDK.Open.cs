@@ -15,6 +15,7 @@ public partial class OctopusSDK
     public static void Open(OctopusNotification notification = null, OctopusNavigationMode? navigationMode = null)
     {
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.Open(notification, navigationMode);
 #elif UNITY_ANDROID
@@ -52,6 +53,7 @@ public partial class OctopusSDK
     public static void OpenGroup(string groupId, OctopusNavigationMode? navigationMode = null)
     {
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.OpenGroup(groupId, navigationMode);
 #elif UNITY_ANDROID
@@ -76,6 +78,7 @@ public partial class OctopusSDK
     public static void OpenPost(string postId, OctopusNavigationMode? navigationMode = null)
     {
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.OpenPost(postId, navigationMode);
 #elif UNITY_ANDROID
@@ -106,18 +109,18 @@ public partial class OctopusSDK
         NavigationModeCode(navigationMode);
         OctopusPrefilledPostMarshal.ToArgs(prefilled, out string text, out string topicId,
             out string imagePathsJson, out string ctaLabelJson, out string ctaUrl);
-        StashActiveBridgeShareSigner(prefilled);
+        string signerId = SetBridgeShareSigner(prefilled);
 #if UNITY_EDITOR
         MockBackend.OpenCreatePost(prefilled, navigationMode);
 #elif UNITY_ANDROID
         using (AndroidJavaClass plugin = new AndroidJavaClass("com.octopuscommunity.bridge.Bridge"))
         {
             plugin.CallStatic("openCreatePost", text, topicId, imagePathsJson, ctaLabelJson, ctaUrl,
-                prefilled?.SignBridgeShare != null, NavigationModeCode(navigationMode));
+                signerId, NavigationModeCode(navigationMode));
         }
 #elif UNITY_IOS
         OctopusSdkOpenCreatePost(text, topicId, imagePathsJson, ctaLabelJson, ctaUrl,
-            prefilled?.SignBridgeShare != null ? 1 : 0, NavigationModeCode(navigationMode));
+            signerId, NavigationModeCode(navigationMode));
 #endif
     }
 
@@ -129,6 +132,7 @@ public partial class OctopusSDK
     public static void OpenProfile(string clientUserId = null, OctopusNavigationMode? navigationMode = null)
     {
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.OpenProfile(clientUserId, navigationMode);
 #elif UNITY_ANDROID
@@ -146,6 +150,7 @@ public partial class OctopusSDK
     public static void OpenActivity(OctopusNavigationMode? navigationMode = null)
     {
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.OpenActivity(navigationMode);
 #elif UNITY_ANDROID
@@ -172,6 +177,7 @@ public partial class OctopusSDK
     {
         if (memberId == null) throw new System.ArgumentNullException("memberId");
         NavigationModeCode(navigationMode);
+        SetBridgeShareSigner(null);
 #if UNITY_EDITOR
         MockBackend.OpenMemberActivity(memberId, navigationMode);
 #elif UNITY_ANDROID
@@ -206,7 +212,7 @@ public partial class OctopusSDK
 
     [DllImport("__Internal")]
     private static extern void OctopusSdkOpenCreatePost(
-        string text, string topicId, string imagePathsJson, string ctaLabelJson, string ctaUrl, int hasSigner, int navigationMode);
+        string text, string topicId, string imagePathsJson, string ctaLabelJson, string ctaUrl, string signerId, int navigationMode);
     [DllImport("__Internal")]
     private static extern void OctopusSdkOpenProfile(string clientUserId, int navigationMode);
 

@@ -56,7 +56,7 @@ public class OctopusConnectUserErrorsTests
     public void ParsesCodesAndPreservesEscapedMessages(string wireCode, OctopusClientUserErrorCode expected)
     {
         var error = OctopusClientUserErrorParsing.FromJson(
-            "{\"code\":\"" + wireCode + "\",\"message\":\"nickname: \\\"taken\\\"\\n\\u2764\"}");
+            "{\"code\":\"" + wireCode + "\",\"message\":\"nickname: \\\"taken\\\"\\n\\u2764\"}", out _);
         Assert.AreEqual(expected, error.Code);
         Assert.AreEqual("nickname: \"taken\"\n❤", error.Message);
     }
@@ -68,9 +68,72 @@ public class OctopusConnectUserErrorsTests
     [TestCase("{\"message\":\"\\uZZZZ\"}")]
     public void MalformedAndMissingPayloadsReturnOther(string json)
     {
-        var error = OctopusClientUserErrorParsing.FromJson(json);
+        var error = OctopusClientUserErrorParsing.FromJson(json, out _);
         Assert.AreEqual(OctopusClientUserErrorCode.Other, error.Code);
         Assert.IsNotEmpty(error.Message);
+    }
+
+    [TestCase(true, OctopusClientUserErrorCode.MissingToken)]
+    [TestCase(false, OctopusClientUserErrorCode.Other)]
+    public void NativeTimeoutTakesPrecedenceOverProviderError(bool tokenTimedOut, OctopusClientUserErrorCode expected)
+    {
+        OctopusClientUserError error = null;
+        int id = OctopusSDK.RegisterConnectUserCallbacks(() => Assert.Fail(), e => error = e);
+        typeof(OctopusSDK).GetMethod("RecordConnectUserTokenError", BindingFlags.Static | BindingFlags.NonPublic)
+            .Invoke(null, new object[] { id, new OctopusClientUserError(OctopusClientUserErrorCode.Other, "Provider failed") });
+        var timeoutField = tokenTimedOut ? ",\"tokenTimedOut\":true" : "";
+        _channel.OnConnectUserFailed(id + "\n{\"code\":\"missingToken\",\"message\":\"No token\"" + timeoutField + "}");
+        Drain();
+        Assert.AreEqual(expected, error.Code);
+        Assert.AreEqual(tokenTimedOut ? "No token" : "Provider failed", error.Message);
+    }
+
+    [Test]
+    public void TokenRequestCallbackReturnsWhileProviderIsBlocked()
+    {
+        using (var started = new ManualResetEventSlim())
+        using (var release = new ManualResetEventSlim())
+        {
+            var providerDone = new TaskCompletionSource<string>();
+            PrivateField("TokenProvider").SetValue(null, (Func<Task<string>>)(() =>
+            {
+                started.Set();
+                release.Wait();
+                providerDone.SetResult("provider-response");
+                return providerDone.Task;
+            }));
+            int connectionId = (int)PrivateField("_tokenProviderConnectionId").GetValue(null);
+            var caller = new Thread(() => _channel.OnTokenRequested(connectionId + "\n1\ntrue"));
+            caller.IsBackground = true;
+            caller.Start();
+            try
+            {
+                Assert.IsTrue(started.Wait(5000));
+                Assert.IsTrue(caller.Join(5000));
+            }
+            finally
+            {
+                release.Set();
+                caller.Join(5000);
+                providerDone.Task.Wait(5000);
+            }
+        }
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ProviderErrorOnlyAppliesToTheConnectionThatRequestedTheToken(bool connecting)
+    {
+        OctopusClientUserError error = null;
+        bool connected = false;
+        int id = OctopusSDK.RegisterConnectUserCallbacks(() => connected = true, e => error = e);
+        var token = OctopusSDK.GetTokenForRequest(id, () => throw new InvalidOperationException("Provider failed"),
+            connecting).GetAwaiter().GetResult();
+        Assert.AreEqual("", token);
+        OctopusSDK.CompleteConnectUser(id, null);
+        Drain();
+        Assert.AreEqual(!connecting, connected);
+        Assert.AreEqual(connecting ? "Provider failed" : null, error?.Message);
     }
 
     [Test]

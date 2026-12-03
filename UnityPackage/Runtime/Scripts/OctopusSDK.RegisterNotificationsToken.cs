@@ -6,8 +6,10 @@ using UnityEngine;
 
 public partial class OctopusSDK
 {
+    /// <summary>Registers a push token. A null or empty token is ignored.</summary>
     public static void RegisterNotificationsToken(string token)
     {
+        if (string.IsNullOrEmpty(token)) return;
 #if UNITY_EDITOR
         MockBackend.RegisterNotificationsToken(token);
 #elif UNITY_ANDROID

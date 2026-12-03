@@ -120,6 +120,9 @@ public partial class OctopusSDK
     {
         public void OnNotSeenNotificationsCount(string count)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!TryReadAndroidSnapshot(count, out count)) return;
+#endif
             OctopusSDK.TriggerOnNotSeenNotificationsCount(int.Parse(count));
         }
     }

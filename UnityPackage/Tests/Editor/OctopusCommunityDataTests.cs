@@ -35,6 +35,55 @@ public class OctopusCommunityDataTests
         UnityEngine.Object.DestroyImmediate(_object);
     }
 
+    private static int ObservationId()
+    {
+        return (int)typeof(OctopusSDK).GetField("_communityDataGeneration",
+            BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+    }
+
+    [Test]
+    public void Observation_LateIosMessageCannotReachReplacement()
+    {
+        OctopusSDK.StartObservingCommunityData(Member);
+        int old = ObservationId();
+        OctopusSDK.StartObservingCommunityData(OctopusCommunityMemberId.FromClientUserId("next"));
+        Drain();
+        _updates.Clear();
+        _channel.OnCommunityDataChanged(old + "\nnull");
+        _channel.OnCommunityDataChanged(old + "\n{\"profileId\":\"member\"}");
+        _channel.OnCommunityDataChanged(ObservationId() + "\n{\"profileId\":\"next\"}");
+        Drain();
+        Assert.AreEqual(1, _updates.Count);
+        Assert.AreEqual("next", _updates[0].ProfileId);
+    }
+
+    [Test]
+    public void Observation_ReplacementBySubscriberStopsDeliveryOfOldSnapshot()
+    {
+        var next = OctopusCommunityMemberId.FromProfileId("next");
+        OctopusSDK.Mock.SetCommunityData(Member, new OctopusCommunityData("member"));
+        OctopusSDK.Mock.SetCommunityData(next, new OctopusCommunityData("next"));
+        Action<OctopusCommunityData> replace = data =>
+        {
+            if (data.ProfileId == "member") OctopusSDK.StartObservingCommunityData(next);
+        };
+        var delivered = new List<string>();
+        Action<OctopusCommunityData> record = data => delivered.Add(data.ProfileId);
+        OctopusSDK.OnCommunityDataChanged += replace;
+        OctopusSDK.OnCommunityDataChanged += record;
+        try
+        {
+            OctopusSDK.StartObservingCommunityData(Member);
+            Drain();
+            CollectionAssert.AreEqual(new[] { "next" }, delivered);
+        }
+        finally
+        {
+            OctopusSDK.OnCommunityDataChanged -= replace;
+            OctopusSDK.OnCommunityDataChanged -= record;
+        }
+    }
+
     private void OnChanged(OctopusCommunityData data) { _updates.Add(data); }
     private void Drain()
     {
@@ -106,7 +155,7 @@ public class OctopusCommunityDataTests
         var next = new OctopusCommunityData("other-profile", 3);
         OctopusSDK.Mock.SetCommunityData(other, next);
         OctopusSDK.StartObservingCommunityData(Member);
-        _channel.OnCommunityDataChanged("{\"profileId\":\"member\"}");
+        _channel.OnCommunityDataChanged(ObservationId() + "\n{\"profileId\":\"member\"}");
         OctopusSDK.StartObservingCommunityData(other);
         OctopusSDK.Mock.SetCommunityData(Member, new OctopusCommunityData("member", 4));
         Drain();
@@ -165,7 +214,7 @@ public class OctopusCommunityDataTests
         OctopusSDK.StartObservingCommunityData(Member);
         Drain();
         _updates.Clear();
-        _channel.OnCommunityDataChanged(CommunityDataPayload(score));
+        _channel.OnCommunityDataChanged(ObservationId() + "\n" + CommunityDataPayload(score));
         Assert.IsEmpty(_updates);
         Drain();
         Assert.AreEqual(1, _updates.Count);
@@ -213,7 +262,7 @@ public class OctopusCommunityDataTests
         Assert.AreEqual(0, _updates.Count);
         Drain();
         Assert.AreEqual("member", _updates[0].ProfileId);
-        _channel.OnCommunityDataChanged("null");
+        _channel.OnCommunityDataChanged(ObservationId() + "\nnull");
         Drain();
         Assert.AreEqual(2, _updates.Count);
         Assert.IsNull(_updates[1]);
